@@ -240,7 +240,7 @@ void direct_split(int devices) {
             fixtures[i].reset();
         }
     }
-    fs::remove(root / "direct-v1");
+    fs::remove(root / "direct-v2");
     fs::remove(root);
 }
 

@@ -41,6 +41,9 @@ void direct_cache(const fs::path& root) {
         meta.live.gdn = {uint8_t(stage)};
         meta.checkpoints.emplace_back().ids = {chat};
         meta.checkpoints.front().plan.chunk = 23;
+        meta.checkpoints.front().plan.pipe = 0.125;
+        meta.checkpoints.front().plan.single = true;
+        meta.checkpoints.front().pinned = true;
         meta.layer_lo = stage;
         meta.layer_hi = stage + 1;
         SessionKvSource kv;
@@ -54,7 +57,7 @@ void direct_cache(const fs::path& root) {
     };
     auto files = [&] {
         std::vector<fs::path> paths;
-        for (const auto& f : fs::recursive_directory_iterator(root / "direct-v1"))
+        for (const auto& f : fs::recursive_directory_iterator(root / "direct-v2"))
             if (f.path().extension() == ".session") paths.push_back(f.path());
         std::sort(paths.begin(), paths.end());
         return paths;
@@ -86,7 +89,8 @@ void direct_cache(const fs::path& root) {
         if (i) l.admit = [](uint64_t, std::string& why) { why = "low RAM"; return false; };
         return true;
     }, image, err) && match(1).serial == m.serial && image.kv.empty(), "temporary RAM refusal preserves the entry");
-    check(disk.load(m.serial, 2, limits, image, err), "load under a RAM floor smaller than the K/V");
+    auto io = std::make_shared<SessionStreamStatus>();
+    check(disk.load(m.serial, 2, limits, image, err, io), "load under a RAM floor smaller than the K/V");
     if (image.kv.empty() || image.stage_images.size() != 1) return;
     const auto& kv = image.kv.front();
     check(kv.k.size() == length && kv.k.segment_count() == 0 && kv.k.streamed(), "no host K/V segments");
@@ -98,6 +102,7 @@ void direct_cache(const fs::path& root) {
     }), "stream verified bytes across unaligned boundaries");
     check(image.stage_images.front().kv.front().pooled == ConversationBuffer{5,6,7,8,9,10,11,12,13},
           "later stage and last partial block");
+    check(!io->failed && io->bytes_read == disk.bytes(), "one read per file block including the metadata boundary");
     const auto used = disk.bytes();
     chat = 2;
     check(!disk.put(2, [&](size_t i, auto write) { return i == 0 && capture(i, write); }, err) &&
@@ -121,7 +126,7 @@ void direct_cache(const fs::path& root) {
               "a missing stage releases the remaining files and slot");
     }
 #ifndef _WIN32
-    // A changed file after the first pass must not supply unchecked bytes on the second.
+    // A change after metadata validation must not supply unchecked bytes.
     length = 2 * block + 17;
     check(disk.put(1, capture, err) && disk.load(match(chat).serial, 1, limits, image, err), "prepare a changed-block test");
     auto paths = files();
@@ -154,6 +159,134 @@ void direct_cache(const fs::path& root) {
     ++chat;
     check(disk.put(1, capture, err) && disk.size() == 1 && disk.bytes() <= 3 * block && files().size() == 1,
           "the byte limit also evicts below the slot limit");
+    disk.clear();
+    const DirectConversationCache::Persistence persist{2, 4, 1};
+    auto reopen = [&](DirectConversationCache& c, size_t slots = 2, uint64_t cap = 4 * (16u << 20)) {
+        return c.open(root, {31, 57}, slots, cap, 0, err, persist);
+    };
+    auto lookup = [&](DirectConversationCache& c) { return c.best(std::vector<int>{chat, 2, 3, 4}, {{1, 123}}, true); };
+    auto index = [&] {
+        for (const auto& f : fs::recursive_directory_iterator(root / "direct-v2"))
+            if (f.path().extension() == ".index") return f.path();
+        return fs::path{};
+    };
+    size_t persisted = 0;
+    length = 2 * block + 17;
+    {
+        DirectConversationCache c;
+        check(reopen(c) && c.persistent() && c.put(2, capture, err), "commit persistent split snapshot");
+        persisted = c.bytes();
+        DirectConversationCache concurrent;
+        check(reopen(concurrent) && !concurrent.persistent() && !concurrent.size(), "locked namespace stays private");
+    }
+    check(files().size() == 2 && !index().empty(), "persistent stages and commit record survive shutdown");
+    {
+        DirectConversationCache c;
+        auto settings = persist;
+        settings.admit = [](uint64_t, std::string& why) { why = "low RAM"; return false; };
+        check(!c.open(root, {31, 57}, 2, 4 * block, 0, err, settings) && files().size() == 2 && !index().empty(),
+              "a temporary RAM refusal on restart preserves the committed group");
+        check(!c.enabled() && reopen(c) && c.persistent() && c.size() == 1, "failed open releases its lock and can be retried");
+    }
+    {
+        DirectConversationCache c;
+        auto settings = persist;
+        settings.auto_free = 3 * persisted;
+        check(c.open(root, {31, 57}, 2, 4 * block, 0, err, settings) && c.cap() == persisted && c.size() == 1,
+              "an automatic budget counts already committed bytes when sizing the cache again");
+    }
+    {
+        DirectConversationCache c;
+        check(reopen(c) && lookup(c).tokens == 3 && c.bytes() == persisted, "restart adopts split chat with byte accounting");
+        auto progress = std::make_shared<SessionStreamStatus>();
+        check(c.load(lookup(c).serial, 2, limits, image, err, progress) && !image.checkpoints.empty() &&
+              image.checkpoints.front().plan.chunk == 23 && image.checkpoints.front().plan.pipe == 0.125 &&
+              image.checkpoints.front().plan.single && image.checkpoints.front().pinned && progress->bytes_read < persisted - block,
+              "only the metadata blocks are read on open, prompt plan survives");
+        image = {};
+    }
+    parts = files();
+    if (parts.size() == 2) {
+        auto path = fs::file_size(parts.front()) > fs::file_size(parts.back()) ? parts.front() : parts.back();
+        std::fstream f(path, std::ios::binary | std::ios::in | std::ios::out);
+        f.seekp(-1, std::ios::end);
+        f.put('x');
+        f.close();
+        DirectConversationCache c;
+        auto progress = std::make_shared<SessionStreamStatus>();
+        check(reopen(c) && c.load(lookup(c).serial, 2, limits, image, err, progress), "late damage deferred until restore");
+        uint8_t b = 0;
+        check(!image.kv.empty() && !image.kv.front().k.read(&b, 2 * block, 1) && progress->failed,
+              "a corrupt final block signals a late read failure");
+        image = {};
+        c.drop(lookup(c).serial);
+    }
+    length = 17;
+    {
+        DirectConversationCache c;
+        check(reopen(c) && c.put(2, capture, err), "park after damaged snapshot");
+        ++chat;
+        check(c.put(2, capture, err), "second persistent entry");
+    }
+    {
+        DirectConversationCache c;
+        check(reopen(c, 1) && lookup(c).tokens == 3 && c.size() == 1 && files().size() == 2, "restart enforces smaller slot cap");
+        persisted = c.bytes();
+    }
+    {
+        DirectConversationCache c;
+        check(reopen(c, 1, persisted - 1) && c.size() == 0 && files().empty(), "restart enforces smaller byte cap including index");
+        check(!c.put(2, capture, err) && files().empty(), "no partial group when index exceeds budget");
+    }
+    {
+        DirectConversationCache c;
+        check(reopen(c) && c.put(2, capture, err), "write snapshot for damaged index");
+    }
+    if (!index().empty()) {
+        // Keep the length and header intact. A change to a checksum in the directory must invalidate the index.
+        std::fstream f(index(), std::ios::binary | std::ios::in | std::ios::out);
+        f.seekg(-65, std::ios::end);
+        const int byte = f.get();
+        f.seekp(-65, std::ios::end);
+        f.put(char(byte ^ 1));
+    }
+    {
+        DirectConversationCache c;
+        check(reopen(c) && !c.size() && files().empty() && index().empty(), "broken commit record leaves no orphan stages");
+        check(c.put(2, capture, err), "write snapshot for incomplete group");
+    }
+    if (!files().empty()) fs::remove(files().back());
+    {
+        DirectConversationCache c;
+        check(reopen(c) && !c.size() && files().empty() && index().empty(), "reject group missing a stage on startup");
+        check(c.put(2, capture, err) && c.clear() == 1 && files().empty() && index().empty(), "clear also removes persistent index");
+    }
+    {
+        DirectConversationCache c;
+        check(reopen(c) && c.put(2, capture, err), "write snapshot for interrupted restart");
+    }
+    const auto dir = index().parent_path();
+    if (!dir.empty()) {
+        const auto temp = dir / ".conv-72-0.session.0123456789abcdef.tmp";
+        const auto unrelated = dir / "notes.tmp";
+        touch(temp);
+        touch(unrelated);
+        touch(dir / "conv-72-0.session");
+        DirectConversationCache c;
+        check(reopen(c) && lookup(c).tokens == 3 && files().size() == 2 && !fs::exists(temp) && fs::exists(unrelated),
+              "restart discards only unfinished stage files and private temporary files");
+        check(!c.put(2, [&](size_t i, auto write) { return !i && capture(i, write); }, err) &&
+              c.size() == 1 && files().size() == 2, "interrupted replacement keeps the last committed snapshot");
+    }
+    {
+        DirectConversationCache c;
+        check(reopen(c) && lookup(c).tokens == 3, "the previous snapshot still works after restart");
+    }
+    {
+        DirectConversationCache c;
+        check(c.open(root, {31, 58}, 2, 4 * block, 0, err, persist) && !c.size() && files().empty(),
+              "reject a changed configuration before reading stage payloads");
+    }
 }
 }  // namespace
 

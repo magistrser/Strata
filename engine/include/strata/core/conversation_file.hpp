@@ -150,6 +150,23 @@ using SessionPhase = std::function<void(const char* phase, uint64_t bytes)>;
 // 4 MiB (a slow disk or network folder at 4 MiB/s), at most an hour.  1.2 GB: 345 s.
 int64_t session_phase_limit_s(uint64_t bytes);
 
+// Private direct-cache layouts. An index commits all stages together. A stage
+// stores the K/V directory up front so its body can be read in transfer order.
+struct SessionBlocks {
+    uint64_t bytes = 0;
+    std::vector<uint64_t> hashes;
+};
+struct SessionDirectIndex {
+    uint64_t serial = 0;
+    std::vector<SessionBlocks> stages;
+};
+// Shared by the synchronous restore and its stage readers. A disk fault
+// invalidates the partial restore, independently of device transfer errors.
+struct SessionStreamStatus {
+    bool failed = false;
+    uint64_t bytes_read = 0;
+};
+
 // Optional knobs of a write.
 struct SessionWriteOptions {
     // the free-space PREFLIGHT: refused when the disk has less than the new file plus this many bytes free before the
@@ -162,6 +179,8 @@ struct SessionWriteOptions {
     // tests: return an errno value to make a step fail ("write", "file_flush", "rename", "dir_flush"), 0 to go on
     std::function<int(const char* step)> fault;
     uint64_t max_bytes = UINT64_MAX;   // remaining capacity for one multipart entry
+    SessionBlocks* blocks = nullptr;  // direct stage, filled during the write
+    const SessionDirectIndex* index = nullptr;  // commit record, no K/V
 };
 
 // Writes a temporary file beside `path` (a unique hidden name, created exclusively: never an existing file or link;
@@ -235,6 +254,9 @@ struct SessionReadLimits {
     SessionProgress progress;
     // Keep an open handle and verified block hashes for bounded, read-only K/V restore.
     bool stream_kv = false;
+    const SessionBlocks* blocks = nullptr;  // direct stage, checked on first use of each block
+    std::shared_ptr<SessionStreamStatus> stream_status;
+    SessionDirectIndex* index = nullptr;  // expected serial and stage count supplied by the caller
 };
 // The largest file these limits admit (UINT64_MAX when one of them is open); session_file_read applies it.
 uint64_t session_read_max_file_bytes(const SessionReadLimits& limits);
@@ -243,7 +265,9 @@ uint64_t session_read_max_file_bytes(const SessionReadLimits& limits);
 uint64_t session_read_peak_bytes(uint64_t file_bytes);
 // Working memory for a streamed session, including running states and an aligned I/O block.
 uint64_t session_stream_peak_bytes(const SessionReadLimits& limits, uint64_t file_bytes);
-// Full validation (a regular file with one link, size, header, identity, bounded parse, payload hash) before `image`
+// Manual sessions and indexes validate the payload hash before publication.
+// Direct stages validate metadata now and K/V blocks on access via the index.
+// A regular file with one link, size, header, identity and bounded parse are checked before `image`
 // is replaced.  The file is opened without following a symbolic link (or a reparse point) at its name, and the checks
 // are made on the opened handle.  On failure `image` is unchanged and `status->error` says what kind of failure.
 bool session_file_read(const std::string& path, const SessionFileIdentity& id, SavedConversation& image,

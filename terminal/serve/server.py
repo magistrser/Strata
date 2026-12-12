@@ -396,6 +396,7 @@ def popen(what: str, args: list, role: str = "engine", **kw):
 
 # How long close() gives the engine at each step of ending it (seconds). Module values so that a test can shorten them.
 ENGINE_QUIT_WAIT_S, ENGINE_TERM_WAIT_S, ENGINE_KILL_WAIT_S = 20, 5, 20
+ENGINE_PERSIST_WAIT_S = 120  # allow the engine to flush the last direct SSD snapshot on QUIT
 
 
 def end_leftover_engines(exe: str) -> None:
@@ -680,6 +681,7 @@ class ConvCacheLog:
     EVENT = re.compile(r"conversation cache: (parked|skipped|restored) (\d+) tokens.*?parked=(\d+) bytes=(\d+)"
                        r"(?: evictions=(\d+))?")
     DIRECT_SSD = re.compile(r"conversation cache: direct SSD in .*, up to (\d+) MiB, \d+ slots, (\d+) stages")
+    DIRECT_STATE = re.compile(r"conversation cache: direct SSD (?:adopted|miss) parked=(\d+) bytes=(\d+)")
     DROPPED = re.compile(r"conversation cache: dropped \d+ superseded .*?parked=(\d+)")
     # #6081: a park the cache refused, by reason (the engine's "skip parking (...)" / "allocation failed" lines; a
     # "skipped N tokens" line is put()'s refusal).  The first match names the reason; any other text is the size
@@ -801,6 +803,12 @@ class ConvCacheLog:
                 self.direct_stages = int(m.group(2))
                 self.state["disk_on"], self.state["disk_cap_mib"] = True, float(m.group(1))
                 continue
+            m = self.DIRECT_STATE.search(line)
+            if m and self.direct_stages:
+                self.state["parked"] = int(m.group(1))
+                self.state["disk_files"] = self.state["parked"] * self.direct_stages
+                self.state["disk_mib"] = int(m.group(2)) / 1048576
+                continue
             m = self.EVENT.search(line)
             if m:
                 st = self.state
@@ -854,6 +862,7 @@ class StrataEngine:
     (`temperature=F top_p=F top_k=N seed=N`, the engine's own spelling).  An absent temperature keeps the
     engine's default, which is greedy; `temperature=0` means the same thing, so it is not forwarded.
     """
+    persist_direct = False
     silence_s = ENGINE_SILENCE_S         # #481: main() sets the config's engine_silence_s (survives restart())
     silent_note = None                   # #481: why the server ended a silent engine (death_note says it)
     gpu_busy = None                      # #1317: () -> bool, "the GPU is working" (the telemetry's reading); a GPU at work is not frozen
@@ -911,6 +920,7 @@ class StrataEngine:
         self.q4s_engine = qwen4_kind.is_strata_q4_exe(exe)       # the standalone strata-q4-lite (serve/qwen4_kind.py): Qwen4's .strata builds, the Ling line protocol, its own GEN keys, no logprobs / logit bias
         self.stat = {}                   # the last request's STAT line (Ling: lookahead hit rate, bytes per token, tok/s), see ling32_kind.parse_stat
         self.session_save_reclaim = '--session-save-reclaim' in args
+        self.persist_direct = "--conversation-cache-direct-ssd" in args and "--conversation-spill-persist" in args
         paths = {k: v for k, v in zip(args, args[1:]) if k in ("--native", "--pack") or ((self.ling32_engine or self.q4s_engine) and k == "--model")}
         self.model_path = paths.get("--native") or paths.get("--model") or paths.get("--pack", "pack/full")
         self.log_path = log
@@ -3299,7 +3309,7 @@ class StrataEngine:
                     self.proc.stdin.write("STOP\nQUIT\n")
                     self.proc.stdin.flush()
                     self.proc.stdin.close()  # Windows' detached stdin reader must see EOF before shutdown
-                    self.proc.wait(timeout=ENGINE_QUIT_WAIT_S)
+                    self.proc.wait(timeout=ENGINE_PERSIST_WAIT_S if self.persist_direct else ENGINE_QUIT_WAIT_S)
                 except (OSError, ValueError, subprocess.TimeoutExpired):
                     self.proc.terminate()
                     self.proc.wait(timeout=ENGINE_TERM_WAIT_S)

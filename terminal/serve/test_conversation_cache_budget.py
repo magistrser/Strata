@@ -69,6 +69,37 @@ class EngineArgsBudget(unittest.TestCase):
         state = cache.poll(str(log), 0)
         self.assertEqual((state["disk_reads"], state["restores"], state["disk_files"], state["disk_mib"]), (1, 1, 0, 0))
 
+    def test_direct_ssd_restart_and_invalid_entry_update_only_occupancy(self):
+        flags = ["--conversation-cache-direct-ssd", "--conversation-spill-persist"]
+        args = self.args({**self.cfg, "user_args": flags})
+        self.assertTrue(all(flag in args for flag in flags))
+        self.assertNotIn("--conversation-cache-mib", args)
+        log = self.model.with_suffix(".log")
+        log.write_text("strata serve: conversation cache: direct SSD in /cache, up to 32768 MiB, 4 slots, 2 stages\n"
+                       "strata serve: conversation cache: direct SSD adopted parked=2 bytes=7340032\n", encoding="utf-8")
+        cache = server.ConvCacheLog()
+        state = cache.poll(str(log), 0)
+        self.assertEqual((state["parked"], state["disk_files"], state["disk_mib"]), (2, 4, 7))
+        self.assertEqual((state["parks"], state["disk_writes"], state["bytes"]), (0, 0, 0))
+        with log.open("a", encoding="utf-8") as f:
+            f.write("strata serve: conversation cache: direct SSD miss parked=1 bytes=2097152 (stage 1 block read or checksum failed)\n")
+        state = cache.poll(str(log), 0)
+        self.assertEqual((state["parked"], state["disk_files"], state["disk_mib"]), (1, 2, 2))
+        self.assertEqual((state["restores"], state["disk_reads"]), (0, 0))
+
+    def test_only_persistent_direct_ssd_waits_for_the_last_write_on_quit(self):
+        direct = "--conversation-cache-direct-ssd"
+        persist = "--conversation-spill-persist"
+        for flags in ([], [direct], [persist], [direct, persist]):
+            with self.subTest(flags=flags):
+                engine = server.StrataEngine("missing-executable", flags, lazy=True)
+                engine.proc = proc = mock.Mock()
+                proc.poll.side_effect = [None, 0]
+                engine.close()
+                timeout = server.ENGINE_PERSIST_WAIT_S if len(flags) == 2 else server.ENGINE_QUIT_WAIT_S
+                proc.wait.assert_called_once_with(timeout=timeout)
+                proc.terminate.assert_not_called()
+
     def test_the_other_arguments_are_what_they_were(self):
         with_flag = self.args()
         with mock.patch.dict("os.environ", {"STRATA_NO_AUTO_CONVERSATION_CACHE": "1"}):
