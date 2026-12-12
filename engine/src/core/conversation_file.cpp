@@ -173,10 +173,11 @@ public:
     }
     // a session to restore: the name itself is opened, never what a link or reparse point there points to; it must be
     // an ordinary disk file with one name
-    bool open_session(const std::string& path, uint64_t& size) {
+    bool open_session(const std::string& path, uint64_t& size, bool stream) {
         std::wstring w;
         if (!wide(path, w)) { refused_ = true; error_ = "the path is not valid UTF-8"; return false; }
-        h_ = CreateFileW(w.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+        // A switch can evict the cache entry before its last block is transferred.
+        h_ = CreateFileW(w.c_str(), GENERIC_READ, FILE_SHARE_READ | (stream ? FILE_SHARE_DELETE : 0), nullptr, OPEN_EXISTING,
                          FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
         if (h_ == INVALID_HANDLE_VALUE) { { const DWORD c_ = GetLastError(); kind_ = win_kind(c_); error_ = last_error(c_); } return false; }
         BY_HANDLE_FILE_INFORMATION info{};
@@ -228,7 +229,8 @@ public:
         }
         return (long long) r;
     }
-    bool read_at(uint64_t offset, uint8_t* p, size_t n) {
+    bool read_at(uint64_t offset, uint8_t* p, size_t n, size_t capacity) {
+        if (n > capacity) { error_ = "read exceeds buffer"; return false; }
         LARGE_INTEGER at{};
         at.QuadPart = (LONGLONG) offset;
         if (!SetFilePointerEx(h_, at, nullptr, FILE_BEGIN)) { { const DWORD c_ = GetLastError(); kind_ = win_kind(c_); error_ = last_error(c_); } return false; }
@@ -355,7 +357,7 @@ public:
     }
     // a session to restore: the name itself is opened, never what a symbolic link there points to; it must be a
     // regular file with one name (no hard link to a file elsewhere).  Checked on the opened descriptor.
-    bool open_session(const std::string& path, uint64_t& size) {
+    bool open_session(const std::string& path, uint64_t& size, bool /*stream*/) {
         fd_ = ::open(path.c_str(), O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);   // NONBLOCK: a FIFO cannot hang
         if (fd_ < 0) {
             refused_ = errno == ELOOP;
@@ -406,11 +408,18 @@ public:
             return (long long) r;
         }
     }
-    bool read_at(uint64_t offset, uint8_t* p, size_t n) {
+    bool read_at(uint64_t offset, uint8_t* p, size_t n, size_t capacity) {
+        // A streamed session supplies a full aligned block, even for a short tail. Model reads
+        // have no such padding and use buffered I/O. Never request bytes past the allocation.
+        if (n > capacity) { error_ = "read exceeds buffer"; return false; }
         while (n) {
-            const ssize_t r = ::pread(fd_, p, n, (off_t) offset);
+            const size_t want = direct_ ? std::min(capacity, (n + kAlign - 1) & ~(kAlign - 1)) : n;
+            const ssize_t r = ::pread(fd_, p, want, (off_t) offset);
             if (r < 0 && errno == EINTR) continue;
+            if (r < 0 && errno == EINVAL && direct_ && leave_direct()) continue;
+            if (r > 0 && (size_t) r > n) { error_ = "file grew during read"; return false; }
             if (r <= 0) { kind_ = r < 0 ? errno_kind(errno) : SessionError::io; error_ = r < 0 ? std::strerror(errno) : "file ends early"; return false; }
+            capacity -= (size_t) r;
             p += r; n -= (size_t) r; offset += (uint64_t) r;
         }
         return true;
@@ -586,8 +595,45 @@ private:
     uint64_t total_ = 0;
 };
 
+// A stream keeps the validated descriptor open even if the entry is evicted
+// while parking the outgoing conversation. Verify every block again before
+// copying from it. A failure during device restore must abort the request.
+struct StreamFile final : ConversationBuffer::Reader {
+    RawFile raw;
+    uint64_t bytes = 0, cached = UINT64_MAX;
+    std::vector<uint64_t> hashes;
+    Aligned block;
+    const uint8_t* span(uint64_t at, size_t& n) override {
+        if (at >= bytes) return nullptr;
+        const uint64_t index = at / kBlock;
+        const size_t len = (size_t) std::min<uint64_t>(kBlock, bytes - index * kBlock);
+        if (cached != index) {
+            cached = UINT64_MAX;
+            if (!block || index >= hashes.size() || !raw.read_at(index * kBlock, block.get(), len, kBlock) ||
+                session_hash64(block.get(), len, 0) != hashes[index]) return nullptr;
+            cached = index;
+            progress_beat();
+        }
+        n = std::min(n, len - size_t(at % kBlock));
+        return block.get() + at % kBlock;
+    }
+};
+
 class FileSource {
 public:
+    std::shared_ptr<StreamFile> stream;
+    uint64_t position() const { return total_ - have_ + at_; }
+    bool hash_range(SessionHasher& hash, size_t n) {
+        while (n) {
+            if (at_ == have_ && !fill()) return false;
+            const size_t m = std::min(n, have_ - at_);
+            hash.update(buf_.get() + at_, m);
+            n -= m;
+            at_ += m;
+        }
+        return true;
+    }
+    void finish_stream() { if (stream) stream->block = std::move(buf_); }
     explicit FileSource(RawFile& f) : buf_(aligned_block()), f_(f) {}
     bool ok() const { return buf_ != nullptr; }
     std::string error() const { return buf_ ? f_.error() : std::string("out of memory for the read buffer"); }
@@ -616,6 +662,7 @@ private:
         }
         const uint64_t before = total_;
         total_ += have_;
+        if (stream && have_) stream->hashes.push_back(session_hash64(buf_.get(), have_, 0));
         if (progress && total_ > before) (*progress)(total_, expected);
         return have_ > 0;
     }
@@ -755,6 +802,12 @@ struct In {
         const uint64_t limit = kv_layer < limits.max_kv_bytes.size() ? limits.max_kv_bytes[kv_layer][part] : UINT64_MAX;
         if (!count(n, 1, limit)) return false;
         b = {};
+        if (f->stream && n) {
+            b.bind(f->stream, f->position(), (size_t) n);
+            if (!f->hash_range(hash, (size_t) n)) { kind = f->kind(); return fail("K/V read error"); }
+            left -= n;
+            return true;
+        }
         b.resize((size_t) n);
         return b.visit(0, b.size(), [&](uint8_t* p, size_t c, size_t) { return raw(p, c); });
     }
@@ -843,6 +896,7 @@ void SessionHasher::block(const uint8_t* p) {
 }
 
 void SessionHasher::update(const void* data, size_t n) {
+    if (!n) return;  // A checkpoint's empty arrays can have a null data pointer.
     const uint8_t* p = static_cast<const uint8_t*>(data);
     total_ += n;
     if (npending_) {
@@ -1037,14 +1091,14 @@ bool session_model_fingerprint(const std::vector<SessionModelFile>& files, uint6
                 SessionIdentityBuilder one(0x46494c4553414d50ull);   // "FILESAMP"
                 one.u64("size", size);
                 const uint64_t head = std::min<uint64_t>(size, buf.size());
-                if (!f.read_at(0, buf.data(), (size_t) head)) {
+                if (!f.read_at(0, buf.data(), (size_t) head, buf.size())) {
                     error = "session fingerprint: reading " + file.path + ": " + f.error();
                     return false;
                 }
                 one.bytes("head", buf.data(), (size_t) head);
                 if (size > buf.size()) {
                     const uint64_t tail = std::min<uint64_t>(size - head, buf.size());
-                    if (!f.read_at(size - tail, buf.data(), (size_t) tail)) {
+                    if (!f.read_at(size - tail, buf.data(), (size_t) tail, buf.size())) {
                         error = "session fingerprint: reading " + file.path + ": " + f.error();
                         return false;
                     }
@@ -1098,6 +1152,13 @@ uint64_t session_read_peak_bytes(uint64_t file_bytes) {
     return sat_add(sat_add(sat_add(file_bytes, kBlock), sat_mul(segments, 4096)), uint64_t(1) << 20);
 }
 
+uint64_t session_stream_peak_bytes(const SessionReadLimits& limits, uint64_t file_bytes) {
+    SessionReadLimits meta = limits;
+    for (auto& parts : meta.max_kv_bytes) parts.fill(0);
+    const uint64_t non_kv = std::min(file_bytes, session_read_max_file_bytes(meta));
+    return sat_add(session_read_peak_bytes(non_kv), sat_mul(file_bytes / kBlock + 1, 16));
+}
+
 namespace {
 bool write_impl(const std::string& path, const SavedConversation& image, const std::vector<SessionKvSource>* sources,
                 const SessionFileIdentity& id, size_t& bytes, std::string& error, const SessionWriteOptions& opt,
@@ -1114,6 +1175,11 @@ bool write_impl(const std::string& path, const SavedConversation& image, const s
         return false;
     }
     const uint64_t payload = sizing.n, total = kHeader + payload + kTrailer;
+    if (total > opt.max_bytes) {
+        st.error = SessionError::storage;
+        error = "session file exceeds the disk budget";
+        return false;
+    }
     st.error = SessionError::io;
     if (opt.min_free_bytes) {
         uint64_t avail = 0;
@@ -1251,9 +1317,11 @@ bool read_impl(const std::string& path, const SessionFileIdentity& id, SavedConv
     error.clear();
     st = {};
     st.error = SessionError::invalid;   // every refusal below, unless the step says otherwise
-    RawFile raw;
+    RawFile ordinary;
+    auto stream = limits.stream_kv ? std::make_shared<StreamFile>() : nullptr;
+    RawFile& raw = stream ? stream->raw : ordinary;
     uint64_t size = 0;
-    if (!raw.open_session(path, size)) {
+    if (!raw.open_session(path, size, limits.stream_kv)) {
         st.error = raw.refused() ? SessionError::invalid : raw.kind();
         error = "session file: " + path + ": " + raw.error();
         return false;
@@ -1266,6 +1334,10 @@ bool read_impl(const std::string& path, const SessionFileIdentity& id, SavedConv
         return false;
     }
     FileSource f(raw);
+    if (stream) {
+        stream->bytes = size;
+        f.stream = stream;
+    }
     if (!f.ok()) { st.error = SessionError::memory; error = "session file: " + f.error(); return false; }
     // installed before the first block (the header's) is read: every block reports, the first one included
     if (limits.progress) f.progress.emplace(limits.progress);
@@ -1290,7 +1362,8 @@ bool read_impl(const std::string& path, const SessionFileIdentity& id, SavedConv
     }
     if (limits.admit) {
         std::string why;
-        if (!limits.admit(session_read_peak_bytes(size), why)) {
+        const uint64_t need = stream ? session_stream_peak_bytes(limits, size) : session_read_peak_bytes(size);
+        if (!limits.admit(need, why)) {
             st.error = SessionError::memory;
             error = "session file: " + why;
             return false;
@@ -1306,6 +1379,7 @@ bool read_impl(const std::string& path, const SessionFileIdentity& id, SavedConv
     std::memcpy(&ph, t, 8);
     if (ph != in.hash.digest()) { error = "session file: payload checksum mismatch"; return false; }
     if (std::memcmp(t + 8, kEnd, 8) != 0) { error = "session file: bad end marker"; return false; }
+    f.finish_stream();
     image = std::move(parsed);
     bytes = (size_t) size;
     st.error = SessionError::none;

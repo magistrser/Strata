@@ -1,5 +1,6 @@
 // The conversation cache's SSD tier: its folder per engine process and its budget (conversation_spill.hpp).  No GPU, no model.
 #include "strata/core/conversation_spill.hpp"
+#include "strata/core/conversation_direct.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -24,6 +25,136 @@ void check(bool ok, const char* what) {
 }
 constexpr uint64_t GiB = uint64_t(1) << 30;
 void touch(const fs::path& p) { std::ofstream(p) << "x"; }
+
+void direct_cache(const fs::path& root) {
+    constexpr size_t block = 16u << 20;
+    std::string err;
+    DirectConversationCache disk;
+    check(disk.open(root, {31, 57}, 4, 3 * block, 0, err), "open direct SSD cache");
+    // Generate the bytes only when the writer asks. Neither stage has a host K/V image.
+    int chat = 1;
+    size_t length = 2 * block + 17;
+    auto capture = [&](size_t stage, auto write) {
+        SavedConversation meta;
+        meta.live.ids = {chat, 2, 3};
+        meta.live.imgs = {{1, 123}};
+        meta.live.gdn = {uint8_t(stage)};
+        meta.checkpoints.emplace_back().ids = {chat};
+        meta.checkpoints.front().plan.chunk = 23;
+        meta.layer_lo = stage;
+        meta.layer_hi = stage + 1;
+        SessionKvSource kv;
+        kv.sizes = {stage ? 17 : length, 33, 0, 0, 9};
+        kv.read = [&](size_t part, size_t at, void* p, size_t n) {
+            if (n > block) return false;
+            for (size_t i = 0; i < n; ++i) static_cast<uint8_t*>(p)[i] = uint8_t(stage + part + at + i);
+            return true;
+        };
+        return write(meta, {kv});
+    };
+    auto files = [&] {
+        std::vector<fs::path> paths;
+        for (const auto& f : fs::recursive_directory_iterator(root / "direct-v1"))
+            if (f.path().extension() == ".session") paths.push_back(f.path());
+        std::sort(paths.begin(), paths.end());
+        return paths;
+    };
+    auto match = [&](int id) { return disk.best(std::vector<int>{id, 2, 3, 4}, {{1, 123}}, true); };
+    auto limits = [&](size_t stage, SessionReadLimits& l) {
+        l.layer_range = std::make_pair(stage, stage + 1);
+        l.max_tokens = 4;
+        l.max_checkpoints = l.max_kv_layers = 1;
+        l.max_state_bytes.fill(1);
+        l.max_kv_bytes.push_back({length, 33, 0, 0, 9});
+        l.admit = [](uint64_t need, std::string&) { return need < block * 2; };
+        return true;
+    };
+    check(disk.put(2, capture, err), "park a split session directly");
+    const auto m = match(1);
+    check(m.tokens == 3 && m.live && disk.size() == 1 && files().size() == 2, "one slot covers both stages");
+    check(!disk.best(std::vector<int>{1, 2, 3, 4}, {{1, 123}}, false).tokens, "steering mismatch");
+    check(disk.parked_prefix_tokens({1, 2, 3}, {{1, 123}}, true) == 3 &&
+          disk.parked_prefix_tokens({1, 2, 3, 4}, {{1, 123}}, true) == 3, "park gain counts identical and extended chats");
+    check(!disk.parked_prefix_tokens({1, 2, 3, 4}, {{1, 99}}, true) &&
+          !disk.parked_prefix_tokens({1, 2, 3, 4}, {{1, 123}}, false), "a shared checkpoint does not suppress a new park");
+    auto branch = disk.best(std::vector<int>{1, 2, 3, 4}, {{1, 99}}, true);
+    check(branch.tokens == 1 && !branch.live, "changed picture: only an earlier checkpoint matches");
+    SavedConversation image;
+    check(!disk.load(m.serial, 1, limits, image, err), "reject wrong stage count");
+    check(!disk.load(m.serial, 2, [&](size_t i, SessionReadLimits& l) {
+        if (!limits(i, l)) return false;
+        if (i) l.admit = [](uint64_t, std::string& why) { why = "low RAM"; return false; };
+        return true;
+    }, image, err) && match(1).serial == m.serial && image.kv.empty(), "temporary RAM refusal preserves the entry");
+    check(disk.load(m.serial, 2, limits, image, err), "load under a RAM floor smaller than the K/V");
+    if (image.kv.empty() || image.stage_images.size() != 1) return;
+    const auto& kv = image.kv.front();
+    check(kv.k.size() == length && kv.k.segment_count() == 0 && kv.k.streamed(), "no host K/V segments");
+    check(image.stage_images.front().live.gdn == std::vector<uint8_t>{1} && image.checkpoints.front().plan.chunk == 23,
+          "restore stage metadata and prompt plan");
+    check(kv.k.visit(0, length, [](const uint8_t* p, size_t n, size_t at) {
+        for (size_t i = 0; i < n; ++i) if (p[i] != uint8_t(at + i)) return false;
+        return n <= block;
+    }), "stream verified bytes across unaligned boundaries");
+    check(image.stage_images.front().kv.front().pooled == ConversationBuffer{5,6,7,8,9,10,11,12,13},
+          "later stage and last partial block");
+    const auto used = disk.bytes();
+    chat = 2;
+    check(!disk.put(2, [&](size_t i, auto write) { return i == 0 && capture(i, write); }, err) &&
+          disk.bytes() == used && files().size() == 2 && !match(2).tokens, "failed stage leaves no partial entry");
+    length = 3 * block;
+    check(!disk.put(1, capture, err) && match(1).serial == m.serial, "oversize entry leaves previous chat intact");
+    length = 2 * block + 17;
+    auto parts = files();
+    if (parts.size() == 2) {
+        image = {};
+        touch(parts.back());
+        check(!disk.load(m.serial, 2, limits, image, err) && image.kv.empty(), "corrupt last stage never publishes the first");
+        check(disk.size() == 0 && !disk.bytes() && files().empty(), "discard both files of a damaged conversation");
+    }
+    length = 17;
+    check(disk.put(2, capture, err), "park a second split session");
+    parts = files();
+    if (parts.size() == 2) {
+        fs::remove(parts.back());
+        check(!disk.load(match(chat).serial, 2, limits, image, err) && !match(chat).tokens && files().empty(),
+              "a missing stage releases the remaining files and slot");
+    }
+#ifndef _WIN32
+    // A changed file after the first pass must not supply unchecked bytes on the second.
+    length = 2 * block + 17;
+    check(disk.put(1, capture, err) && disk.load(match(chat).serial, 1, limits, image, err), "prepare a changed-block test");
+    auto paths = files();
+    if (paths.size() == 1 && !image.kv.empty()) {
+        std::fstream f(paths.front(), std::ios::binary | std::ios::in | std::ios::out);
+        f.seekp(block);
+        f.write("broken", 6);
+        f.close();
+        uint8_t b = 0;
+        check(!image.kv.front().k.read(&b, block, 1), "changed block refused before transfer");
+    }
+    image = {};
+    check(disk.clear() == 1 && !disk.bytes() && files().empty(), "clear all stage files");
+#endif
+    length = 17;
+    for (chat = 1; chat <= 5; ++chat) check(disk.put(1, capture, err), "park one stage");
+    check(disk.size() == 4 && !match(1).tokens && match(2).tokens == 3 && files().size() == 4, "four slots, oldest evicted");
+    check(disk.evictions() == 1 && !disk.holds({2, 2}, true) && disk.holds({2}, true),
+          "slot lookup matches only the prefix before a picture");
+    check(disk.load(match(2).serial, 1, limits, image, err), "open a single stage");
+    disk.drop(match(2).serial);
+    uint8_t first = 255;
+    check(!image.kv.empty() && image.kv.front().k.read(&first, 0, 1) && first == 0, "reader survives outgoing park and eviction");
+    image = {};
+    chat = 5;
+    check(disk.put(1, capture, err) && disk.size() == 3 && files().size() == 3, "new copy supersedes the same chat");
+    length = 2 * block;
+    chat = 6;
+    check(disk.put(1, capture, err), "large entry fits beside small ones");
+    ++chat;
+    check(disk.put(1, capture, err) && disk.size() == 1 && disk.bytes() <= 3 * block && files().size() == 1,
+          "the byte limit also evicts below the slot limit");
+}
 }  // namespace
 
 int main() {
@@ -54,6 +185,7 @@ int main() {
     // the folders: two live engines on one root keep each other's folder; a dead one's goes; nothing else is touched
     std::error_code ec;
     const fs::path root = fs::temp_directory_path() / ("strata-spill-test-" + std::to_string(std::random_device{}()));
+    direct_cache(root);
     {   // --conversation-spill-persist: a stable folder per model fingerprint; entries survive a restart, LRU at the cap, a grown conversation replaces its prefix
         auto img = [](std::vector<int32_t> ids, uint8_t fill) {
             SavedConversation s;

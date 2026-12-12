@@ -1,5 +1,7 @@
 #include "strata/core/conversation_snapshot.hpp"
 #include "strata/core/conversation_file.hpp"
+#include "strata/core/conversation_direct.hpp"
+#include "strata/core/on_device.hpp"
 #include "strata/kernels/kv_q4.hpp"
 #include <cuda_runtime.h>
 
@@ -165,6 +167,81 @@ struct Fixture {
 };
 bool equal(const ConversationKv& a,const ConversationKv& b) {
     return a.k==b.k && a.v==b.v && a.k_scale==b.k_scale && a.v_scale==b.v_scale && a.pooled==b.pooled;
+}
+
+// Two real layer ranges. On a single GPU keep the ranges separate on that device.
+void direct_split(int devices) {
+    namespace fs = std::filesystem;
+    const auto root = fs::temp_directory_path() / ("strata-direct-test-" + std::to_string(std::random_device{}()));
+    ModelGeometry g;
+    g.n_layers = 2 * g.qsa_interval;
+    g.ssm_state_size = 2; g.ssm_v_heads = 2; g.ssm_conv_channels = 8;
+    std::string err;
+    const std::vector<int32_t> ids{1, 2, 3, 4, 5};
+    const std::vector<ConversationImageKey> images;
+    const std::vector<ConversationCheckpoint> checkpoints;
+    const ConversationView view{ids, images, checkpoints, true};
+    std::array<SessionState, 2> sessions;
+    std::array<std::array<QsaState, 2>, 2> layers{};
+    std::array<std::unique_ptr<Fixture>, 2> fixtures;
+    std::array<SavedConversation, 2> expected;
+    auto device = [&](size_t i) { return devices > 1 ? int(i) : 0; };
+    for (size_t i = 0; i < sessions.size(); ++i) {
+        const OnDevice on(device(i));
+        fixtures[i] = std::make_unique<Fixture>(kKvInt8, 0);
+        auto& f = *fixtures[i];
+        auto& ss = sessions[i];
+        ss.max_cells = 96;
+        ss.layer_lo = i * g.qsa_interval; ss.layer_hi = ss.layer_lo + g.qsa_interval;
+        ss.qsa_states = layers[i].data(); ss.qsa_ord0 = i; ss.qsa_alloc = 1;
+        ss.gdn_alloc = g.qsa_interval - 1; ss.gdn_ord0 = i * ss.gdn_alloc;
+        ConversationStateSizes z;
+        check(conversation_session_sizes(g, ss, z, err), "split state sizes");
+        f.alloc(ss.gdn_state, z.gdn);
+        f.alloc(f.state.idx_tail, z.tail); f.alloc(f.state.idx_dead, z.dead); f.alloc(f.state.idx_block_pos, z.block_pos);
+        layers[i][i] = f.state;
+        f.fill(uint8_t(21 + i));
+        cuda_check(cudaMemset(ss.gdn_state, 51 + i, z.gdn));
+        cuda_check(cudaMemset(f.state.idx_tail, 31 + i, z.tail));
+        cuda_check(cudaMemset(f.state.idx_dead, 41 + i, z.dead));
+        cuda_check(cudaMemset(f.state.idx_block_pos, 0, z.block_pos));
+        // Checkpoint restore rebuilds the spare index row from idx_dead, as in full_session.
+        const auto row = ids.size() / qsa_real_shapes().idx_block;
+        cuda_check(cudaMemcpy(f.state.idx_pooled + row * g.idx_key_dim, f.state.idx_dead, z.dead, cudaMemcpyDeviceToDevice));
+        check(snap_save(expected[i], view, ss, g, nullptr, err), "reference stage snapshot");
+    }
+    {
+        DirectConversationCache disk;
+        check(disk.open(root, {331, 42}, 1, 64u << 20, 0, err), "create direct SSD cache");
+        check(disk.put(2, [&](size_t i, auto write) {
+            const OnDevice on(device(i));
+            SavedConversation meta;
+            std::vector<SessionKvSource> sources;
+            return conversation_snapshot_sources(meta, sources, view, sessions[i], g, nullptr, err) && write(meta, sources);
+        }, err), "park both devices");
+        auto match = disk.best(std::vector<int>{1,2,3,4,5,6}, {}, true);
+        SavedConversation from_disk;
+        check(disk.load(match.serial, 2, [&](size_t i, SessionReadLimits& limits) {
+            const OnDevice on(device(i));
+            fixtures[i]->fill(93);
+            cuda_check(cudaMemset(sessions[i].gdn_state, 0, expected[i].live.gdn.size()));
+            return conversation_session_read_limits(limits, sessions[i], g, nullptr, 96, 1, err);
+        }, from_disk, err), "validate both stage files");
+        disk.drop(match.serial);
+        for (size_t i = 0; i < sessions.size(); ++i) {
+            const OnDevice on(device(i));
+            const auto& stage = i ? from_disk.stage_images.at(0) : from_disk;
+            check(conversation_snapshot_restore(stage, sessions[i], g, nullptr, err) == ConversationRestore::restored,
+                  "restore the right range on its owning device");
+            SavedConversation back;
+            check(snap_save(back, view, sessions[i], g, nullptr, err) && back.live.gdn == expected[i].live.gdn &&
+                  back.live.tails == expected[i].live.tails && equal(back.kv.front(), expected[i].kv.front()),
+                  "both devices recover their original bytes");
+            fixtures[i].reset();
+        }
+    }
+    fs::remove(root / "direct-v1");
+    fs::remove(root);
 }
 
 void full_swap(int fmt, size_t a_tokens, size_t b_tokens) {
@@ -421,6 +498,20 @@ void full_session(int fmt, int mode, int experts) {
               x.checkpoints.size()==y.checkpoints.size() && equal(x.kv[0],y.kv[0]) && equal(x.kv.back(),y.kv.back()),
               "streamed file equals captured file");
         check(slurp(p1)==slurp(p2),"streamed file is byte-identical to the captured file");
+        {
+            SessionReadLimits stream;
+            stream.stream_kv = true;
+            SavedConversation disk, back;
+            check(conversation_session_read_limits(stream,ss,g,&draft.state,96,1,err) &&
+                  session_file_read(p1,id,disk,n1,err,stream),"open streamed main and draft K/V");
+            check(disk.kv.front().k.streamed() && disk.kv.back().k.streamed(),"no full RAM image of either layer");
+            fill(91);
+            check(conversation_snapshot_restore(disk,ss,g,draft.state,err)==ConversationRestore::restored,
+                  "restore both layers from disk");
+            check(snap_save(back,view,ss,g,draft.state,err) && back.live.gdn==b.live.gdn &&
+                  back.live.dead==b.live.dead && equal(back.kv.front(),b.kv.front()) && equal(back.kv.back(),b.kv.back()),
+                  "streamed device round trip is byte-exact");
+        }
         SavedConversation no_draft, meta_no_draft, loaded;
         std::vector<SessionKvSource> no_draft_sources;
         check(snap_save(no_draft,view,ss,g,nullptr,err),"capture without MTP");
@@ -584,6 +675,7 @@ void full_session(int fmt, int mode, int experts) {
 int main() {
     int devices=0;
     if (cudaGetDeviceCount(&devices)!=cudaSuccess || !devices) return 77;
+    direct_split(devices);
     for (int fmt : std::array<int,4>{kKvF16,kKvInt8,kKvQ4,3}) for (int mode : {0,1,2}) {
         if (fmt==3 && mode!=0) continue;
         Fixture f(fmt,mode);

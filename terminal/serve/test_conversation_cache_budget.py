@@ -42,6 +42,33 @@ class EngineArgsBudget(unittest.TestCase):
         out = self.args()
         self.assertGreater(int(flag_value(out)), 8192)
 
+    def test_direct_ssd_does_not_size_a_ram_cache(self):
+        opts = ["--conversation-cache-direct-ssd", "--conversation-cache-slots", "4", "--conversation-spill-mib", "102400"]
+        args = self.args({**self.cfg, "user_args": opts})
+        self.assertIn("--conversation-cache-direct-ssd", args)
+        self.assertEqual(args[args.index("--conversation-spill-mib") + 1], "102400")
+        self.assertNotIn("--conversation-cache-mib", args)
+        args = self.args({**self.cfg, "user_args": [*opts, "--conversation-cache-mib", "3072"]})
+        self.assertNotIn("--conversation-cache-min-tokens", args)
+
+    def test_direct_ssd_reports_disk_usage_and_one_park_per_split_chat(self):
+        log = self.model.with_suffix(".log")
+        lines = [
+            "strata serve: conversation cache: direct SSD in /some path, up to 102400 MiB, 4 slots, 2 stages",
+            "strata serve: conversation cache: parked 32769 tokens directly on SSD in 100.0 ms; parked=1 bytes=5242880 evictions=2",
+        ]
+        log.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        cache = server.ConvCacheLog()
+        state = cache.poll(str(log), 0)
+        view = server.conversation_cache_view({"conversation_cache_mib": 0}, [], {}, state)
+        self.assertTrue(view["enabled"] and view["disk_on"])
+        self.assertEqual((view["disk_files"], view["disk_mib"], view["disk_cap_mib"], view["bytes"]), (2, 5, 102400, 0))
+        self.assertEqual((view["disk_writes"], view["parks"], view["parked"], view["evictions"]), (1, 1, 1, 2))
+        with log.open("a", encoding="utf-8") as f:
+            f.write("strata serve: conversation cache: restored 32769 tokens (live) in 120.0 ms; parked=0 bytes=0\n")
+        state = cache.poll(str(log), 0)
+        self.assertEqual((state["disk_reads"], state["restores"], state["disk_files"], state["disk_mib"]), (1, 1, 0, 0))
+
     def test_the_other_arguments_are_what_they_were(self):
         with_flag = self.args()
         with mock.patch.dict("os.environ", {"STRATA_NO_AUTO_CONVERSATION_CACHE": "1"}):

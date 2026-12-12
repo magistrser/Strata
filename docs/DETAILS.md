@@ -873,8 +873,9 @@ system prompt with a billing header that changes on every request; the server pi
 | `--conversation-cache-swap-block-mib N` (opt-in) | Exchange compatible host K/V in blocks when switching between parked conversations, reusing the incoming buffers for the outgoing conversation. Set `N` to any whole number from 1 to 256 MiB (for example `17`); default `0` disables it and keeps the original switch and K/V retention. An existing retained K/V prefix that matches the current conversation uses the ordinary park and restore path instead of exchange. |
 | `--conversation-cache-park-gain N` (opt-in) | Park a conversation again only after it advanced N tokens past the copy it would replace. |
 | `--conversation-cache-rewind-keep N` (opt-in) | When a request continues this conversation and at most N of the engine's newest tokens lie past the point where it resumes (for example, the reasoning that a client strips and does not send back), the conversation is not parked. The follow-up then reads only its new tokens instead of first copying the conversation's whole K/V cache. Those N tokens are read again only if that earlier branch is used again. A request that shares only a small part of the conversation (for example only the system prompt) is parked as before. Default `0` parks as before. |
+| `--conversation-cache-direct-ssd` (opt-in) | [Park inactive conversations directly on an SSD](#park-conversations-directly-on-an-ssd). Works with a layer split. Files last until the engine exits. |
 | `--conversation-spill-persist` (opt-in) | Keep the SSD tier of the conversation cache across engine restarts and reboots. The tier then lives in `<data>/conversation-spill/fp-<model fingerprint>/`; at start the entries written by the same model and settings are adopted and found by token prefix like spills of the current run (a resumed session reads its tokens back from the SSD instead of prefilling them), and the folders of other models are removed. A second engine of the same model uses its own per-process folder. Entries have no time limit: one goes only when the size cap needs room (least recently used, read or written, first) or when a longer spill of the same conversation replaces it. Reading an entry leaves it on disk. Default off: a per-process folder removed when the engine ends. |
-| `--conversation-cache-min-free-mib N` | RAM floor, default 2560. Parking and session files are skipped when less than the snapshot plus the floor is available. |
+| `--conversation-cache-min-free-mib N` | RAM floor, default 2560. Parking and session files are skipped when their working memory would leave less than this free. Direct SSD parking counts the buffers and running states instead of a full K/V copy. |
 | `--memory-limit-mib N` (or `STRATA_MEMORY_LIMIT_MIB`) | Total RAM this engine's container may use, for when a container cannot see its own limit. Config `args`: `"--memory-limit-mib", "102400"`. `0` = none. |
 
 The RAM figure the floor is checked against is the smallest of `MemAvailable`, the room under each cgroup limit visible to
@@ -911,7 +912,7 @@ in a RAM copy, as much as the RAM available at the start allows after a headroom
   tight memory limit the system can then swap part of it out: with a 51.75 GiB limit on an R9700 PC (explicit 45.24 GiB budget, one run)
   prompts read at 920 against 1,754 tok/s and decoding ran at 77.7 against 83.3 tok/s.
 
-Snapshots hold running state, checkpoints, used K/V pages and draft-layer K/V. They add host RAM, not VRAM. Oldest parked entries
+RAM snapshots hold running state, checkpoints, used K/V pages and draft-layer K/V. They add host RAM, not VRAM. Oldest parked entries
 are evicted first. A new conversation that starts at a checkpoint inside a parked one (sub-agents that share a system prompt)
 restores that prefix and leaves the parked conversation in place (the log says "borrowed"). Oversized snapshots or host
 allocation failures fall back to ordinary prompt processing. With `--layer-split` a parked conversation holds one image per
@@ -925,6 +926,44 @@ host-backed K/V pool. Borrowed prefixes, session file restores, SSD returns, lay
 unverified mappings, asynchronous snapshots and diagnostic captures use the original path. The exchange also falls back
 if the image and working block cannot fit without an eviction. The block is temporary; it is not a limit on the engine's
 total host RAM.
+
+### Park conversations directly on an SSD
+
+For long chats that exceed the RAM cache budget, add these options to the server's `args` array.
+This option is for the main engine, including the Qwen4 GGUF build. The standalone `.strata` engine
+and Metal do not support it.
+Choose a private folder on your SSD and a disk budget that fits your drive. This example allows four
+parked chats and 32 GiB of stored files.
+
+```json
+[
+  "--conversation-cache-direct-ssd",
+  "--conversation-spill-dir", "/mnt/ssd/strata-chats",
+  "--conversation-spill-mib", "32768",
+  "--conversation-cache-slots", "4"
+]
+```
+
+With this option the engine writes the outgoing conversation straight to disk on a switch. It skips
+the RAM cache even when `--conversation-cache-mib` is set. The active context still needs its usual
+memory. RAM holds the prefix index, plus running states, checkpoints and I/O buffers during a switch.
+Each file uses a 16 MiB buffer. On Linux the engine tries direct I/O and falls back to buffered I/O
+when needed.
+
+The client sends its history as usual. The engine looks for a matching token and image prefix. With
+`--layer-split` it writes one file per stage and checks all stages before restoring any of them.
+It reads the files once to validate them and checks each block again as it copies the K/V back.
+Switching waits for these transfers. A failed save or an invalid file can mean reading the prompt again.
+If a transfer fails after device writes begin, the engine stops to avoid using partial state.
+The Monitor counts one park per conversation. Its disk usage includes all stage files.
+
+- Set `--prompt-cache`, `--conversation-cache-slots` and the disk budget above zero. The disk budget
+  defaults to the smaller of 32 GiB and a quarter of free space. Allow enough for all parked chats
+  and leave extra space for one incoming write. The oldest entries go only after the new files are ready.
+  `--session-min-free-mib` sets the disk reserve and `--conversation-cache-min-free-mib` the RAM reserve.
+- Files contain token IDs and model state. They last for this engine process only.
+  `--conversation-spill-persist` is incompatible. Omit `--conversation-cache-direct-ssd` to return to
+  the usual RAM cache and spill policy. Manual session files below are independent.
 
 ### Session files (disk)
 

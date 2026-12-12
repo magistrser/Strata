@@ -684,7 +684,9 @@ bool conversation_kv_restore(const ConversationKv& image, const QsaState& st, co
             if (!transfer(dst[i], static_cast<const uint8_t*>(slot->p) + off[i], sizes[i], error)) return false;
         return refresh_residency(st, g, upto, error);
     }
-    if (park_host_memcpy_on() && st.kv_mode != 0) {
+    // The parallel copy holds pointers until all visits finish. A disk reader reuses one block per file.
+    if (park_host_memcpy_on() && st.kv_mode != 0 &&
+        std::none_of(src.begin(), src.end(), [](const auto* b) { return b->streamed(); })) {
         std::vector<HostCopySpan> host_spans;
         for (size_t i = 0; i < 4; ++i) {
             if (src[i]->size() > 0 && !dst[i]) { error = "conversation snapshot: missing state buffer"; return false; }
@@ -702,7 +704,10 @@ bool conversation_kv_restore(const ConversationKv& image, const QsaState& st, co
     for (size_t i = 0; i < src.size(); ++i)
         if (!src[i]->visit(0, src[i]->size(), [&](const uint8_t* p, size_t n, size_t at) {
                 return transfer(static_cast<uint8_t*>(dst[i]) + at, p, n, error);
-            })) return false;
+            })) {
+            if (error.empty()) error = "conversation snapshot: failed to read a K/V block";
+            return false;
+        }
     return refresh_residency(st, g, upto, error);
 }
 
@@ -730,7 +735,9 @@ bool conversation_kv_restore_prefix(const ConversationKv& image, const QsaState&
             if (!transfer(dst[i], static_cast<const uint8_t*>(slot->p) + off[i], sizes[i], error)) return false;
         return refresh_residency(st, g, upto, error);
     }
-    if (park_host_memcpy_on() && st.kv_mode != 0) {
+    // The parallel copy holds pointers until all visits finish. A disk reader reuses one block per file.
+    if (park_host_memcpy_on() && st.kv_mode != 0 &&
+        std::none_of(src.begin(), src.end(), [](const auto* b) { return b->streamed(); })) {
         std::vector<HostCopySpan> host_spans;
         for (size_t i = 0; i < 4; ++i) {
             if (sizes[i] > 0 && !dst[i]) { error = "conversation snapshot: missing state buffer"; return false; }
@@ -748,7 +755,10 @@ bool conversation_kv_restore_prefix(const ConversationKv& image, const QsaState&
     for (size_t i = 0; i < src.size(); ++i)
         if (!src[i]->visit(0, sizes[i], [&](const uint8_t* p, size_t n, size_t at) {
                 return transfer(static_cast<uint8_t*>(dst[i]) + at, p, n, error);
-            })) return false;
+            })) {
+            if (error.empty()) error = "conversation snapshot: failed to read a K/V block";
+            return false;
+        }
     return refresh_residency(st, g, upto, error);
 }
 

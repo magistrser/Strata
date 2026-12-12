@@ -10,6 +10,7 @@
 #include <initializer_list>
 #include <memory>
 #include <new>
+#include <stdexcept>
 #include <utility>
 #include <vector>
 
@@ -36,6 +37,19 @@ inline void segment_free(void* p, size_t bytes) noexcept {
 // needed because a parked image and its retained active buffers have one owner.
 class ConversationBuffer {
 public:
+    // A validated session may own a file instead of allocating K/V segments.
+    // The span is read-only and valid only until the next call on this reader.
+    struct Reader {
+        virtual ~Reader() = default;
+        virtual const uint8_t* span(uint64_t at, size_t& n) = 0;
+    };
+    void bind(std::shared_ptr<Reader> reader, uint64_t begin, size_t n) {
+        *this = ConversationBuffer{};
+        reader_ = std::move(reader);
+        begin_ = begin;
+        size_ = n;
+    }
+    bool streamed() const { return bool(reader_); }
     static constexpr size_t segment_bytes = 16 * 1024 * 1024;
     ConversationBuffer() = default;
     ConversationBuffer(std::initializer_list<uint8_t> values) {
@@ -48,10 +62,13 @@ public:
     ConversationBuffer(const ConversationBuffer&) = default;
     ConversationBuffer& operator=(const ConversationBuffer&) = default;
     ConversationBuffer(ConversationBuffer&& other) noexcept
-        : segments_(std::move(other.segments_)), size_(std::exchange(other.size_, 0)) {}
+        : segments_(std::move(other.segments_)), size_(std::exchange(other.size_, 0)),
+          reader_(std::move(other.reader_)), begin_(other.begin_) {}
     ConversationBuffer& operator=(ConversationBuffer&& other) noexcept {
         if (this == &other) return *this;
         segments_ = std::move(other.segments_);
+        reader_ = std::move(other.reader_);
+        begin_ = other.begin_;
         size_ = std::exchange(other.size_, 0);
         return *this;
     }
@@ -83,6 +100,7 @@ public:
     }
     void resize(size_t n, uint8_t value = 0) { resize_impl(n, &value); }
     void resize_impl(size_t n, const uint8_t* value) {
+        if (reader_) throw std::logic_error("a streamed K/V range is immutable");
         if (n > size_) {
             const size_t held = size_;
             const bool growing = held != 0;
@@ -129,9 +147,21 @@ public:
 
     // fn(pointer, count, absolute_offset); false aborts a transfer immediately.
     template<class Fn> bool visit(size_t offset, size_t count, Fn fn) {
+        if (reader_) return false;
         return visit_impl(*this, offset, count, fn);
     }
     template<class Fn> bool visit(size_t offset, size_t count, Fn fn) const {
+        if (reader_) {
+            if (offset > size_ || count > size_ - offset) return false;
+            while (count) {
+                size_t n = count;
+                const auto* p = reader_->span(begin_ + offset, n);
+                if (!p || !n || n > count || !fn(p, n, offset)) return false;
+                count -= n;
+                offset += n;
+            }
+            return true;
+        }
         return visit_impl(*this, offset, count, fn);
     }
     bool read(void* target, size_t offset, size_t count) const {
@@ -142,6 +172,14 @@ public:
     }
     bool operator==(const ConversationBuffer& other) const {
         if (size_ != other.size_) return false;
+        if (reader_ || other.reader_) {
+            std::vector<uint8_t> a(std::min<size_t>(size_, 65536)), b(a.size());
+            for (size_t i = 0; i < size_; i += a.size()) {
+                const auto n = std::min(a.size(), size_ - i);
+                if (!read(a.data(), i, n) || !other.read(b.data(), i, n) || std::memcmp(a.data(), b.data(), n)) return false;
+            }
+            return true;
+        }
         size_t a = 0, b = 0, x = 0, y = 0;
         while (a < segments_.size() && b < other.segments_.size()) {
             const auto& left = segments_[a];
@@ -201,6 +239,8 @@ private:
     }
     std::vector<Segment> segments_;
     size_t size_ = 0;
+    std::shared_ptr<Reader> reader_;
+    uint64_t begin_ = 0;
 };
 
 // The caller has validated non-overlapping CPU ranges and grown `parked` to

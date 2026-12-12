@@ -679,6 +679,7 @@ class ConvCacheLog:
         r"\(\d+ running slots? not kept after their reply\); reading this prompt from token 0)$")
     EVENT = re.compile(r"conversation cache: (parked|skipped|restored) (\d+) tokens.*?parked=(\d+) bytes=(\d+)"
                        r"(?: evictions=(\d+))?")
+    DIRECT_SSD = re.compile(r"conversation cache: direct SSD in .*, up to (\d+) MiB, \d+ slots, (\d+) stages")
     DROPPED = re.compile(r"conversation cache: dropped \d+ superseded .*?parked=(\d+)")
     # #6081: a park the cache refused, by reason (the engine's "skip parking (...)" / "allocation failed" lines; a
     # "skipped N tokens" line is put()'s refusal).  The first match names the reason; any other text is the size
@@ -686,7 +687,7 @@ class ConvCacheLog:
     SKIP = re.compile(r"conversation cache: (?:skip parking \((.*)\)|allocation failed; skip parking)")
     REASONS = (("gave no memory back", "ram_no_progress"), ("physical RAM admission", "ram_floor"),
                ("RAM floor after capture", "ram_after_capture"), ("exceeds available budget", "budget"),
-               ("below the", "short"), ("stage CUDA", "estimate"))
+               ("exceeds the disk budget", "budget"), ("below the", "short"), ("stage CUDA", "estimate"))
     READ_MAX = 1 << 20                                  # at most the last MiB of new lines per read
     # 0.2.25: strata-inkling's own words (ink_serve.h): a conversation parked in host RAM (--slot-cache-mib) and put back, one dropped when the budget is full, and the disk layer
     # (--conversation-cache-dir): on at start, a conversation written to a file, one read back (also after a restart).
@@ -704,6 +705,7 @@ class ConvCacheLog:
         self.reset()
 
     def reset(self):
+        self.direct_stages = 0                          # direct SSD parks use one file per stage and no RAM tier
         self.after_write = False                        # the line before was a conversation file write: the RAM-park line that follows is the same park
         self.state = {"parked": 0, "bytes": 0, "evictions": 0, "parks": 0, "restores": 0, "last_event": None,
                       "last_tokens": None, "last_at": None, "refused": {}, "refused_total": 0, "last_refused": None,
@@ -791,15 +793,29 @@ class ConvCacheLog:
             if "conversation cache:" not in line:
                 if self.CLEARED.fullmatch(line):
                     self.state["parked"] = self.state["bytes"] = 0
+                    if self.direct_stages:
+                        self.state["disk_files"], self.state["disk_mib"] = 0, 0.0
+                continue
+            m = self.DIRECT_SSD.search(line)
+            if m:
+                self.direct_stages = int(m.group(2))
+                self.state["disk_on"], self.state["disk_cap_mib"] = True, float(m.group(1))
                 continue
             m = self.EVENT.search(line)
             if m:
                 st = self.state
-                st["parked"], st["bytes"] = int(m.group(3)), int(m.group(4))
+                st["parked"] = int(m.group(3))
+                if self.direct_stages:
+                    st["disk_files"] = st["parked"] * self.direct_stages
+                    st["disk_mib"] = int(m.group(4)) / 1048576
+                else:
+                    st["bytes"] = int(m.group(4))
                 if m.group(5) is not None:
                     st["evictions"] = int(m.group(5))
                 if m.group(1) != "skipped":
                     st["parks" if m.group(1) == "parked" else "restores"] += 1
+                    if self.direct_stages:
+                        st["disk_writes" if m.group(1) == "parked" else "disk_reads"] += 1
                     st["last_event"], st["last_tokens"], st["last_at"] = m.group(1), int(m.group(2)), now
                 else:
                     self._refused("put")
@@ -4132,11 +4148,14 @@ def engine_args(cfg: dict, exe: str | None = None, *, announce: bool = True) -> 
         args = [arg for arg in args if arg != "--prompt-cache-spread"]
         if announce:
             print("[strata] This engine does not support spreading prompt cache checkpoints, so it uses its usual checkpoint policy.", flush=True)
-    args = conversation_cache_min_tokens_args(args, exe or cfg.get("exe"))
+    direct_ssd = "--conversation-cache-direct-ssd" in args
+    if not direct_ssd:
+        args = conversation_cache_min_tokens_args(args, exe or cfg.get("exe"))
     if qwen4_kind.is_qwen4(cfg):                            # #8413: a Windows PC keeps RAM free from the parked conversations too (the GGUF build's engine; any other start is as it was)
         engine_exe = exe or cfg.get("exe")
         args = qwen4_kind.ram_floor_args(cfg, args, takes_flag=(lambda flag: engine_has_text(engine_exe, flag.encode())) if engine_exe else None)
-    args = conversation_cache_budget_args(args, exe or cfg.get("exe"), announce)
+    if not direct_ssd:
+        args = conversation_cache_budget_args(args, exe or cfg.get("exe"), announce)
     return draft_costs_args(cfg, learned_profile_args(cfg, args), exe or cfg.get("exe"))
 
 
